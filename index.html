@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Hız Ölçer">
+<title>GPS Hız Ölçer</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #111318; color: #e8e8ea; }
+  main { max-width: 520px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 20px; font-weight: 500; margin: 8px 0 16px; }
+  h2 { font-size: 16px; font-weight: 500; margin: 20px 0 8px; }
+  .speed { text-align: center; margin: 12px 0 4px; }
+  .speed b { font-size: 120px; font-weight: 500; line-height: 1; }
+  .unit { text-align: center; color: #9a9ca3; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; text-align: center; margin-top: 16px; }
+  .grid div span { display: block; font-size: 20px; font-weight: 500; }
+  .grid div small { color: #9a9ca3; font-size: 12px; }
+  button { width: 100%; height: 56px; border: 0; border-radius: 12px; font-size: 17px; background: #9ec9ff; color: #002a52; cursor: pointer; margin-top: 16px; }
+  button.stop { background: #ff8a80; color: #5c0000; }
+  button.secondary { background: #262a33; color: #e8e8ea; height: 44px; font-size: 15px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid #2a2e37; }
+  .row small { color: #9a9ca3; display: block; }
+  .card { background: #1b1e25; border-radius: 12px; padding: 12px; margin-top: 12px; font-size: 14px; line-height: 1.6; }
+  .status { color: #ffb4a9; min-height: 20px; font-size: 14px; margin-top: 8px; }
+  .trip { padding: 12px 0; border-bottom: 1px solid #2a2e37; cursor: pointer; }
+  .trip small { color: #9a9ca3; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td, th { text-align: left; padding: 6px 0; border-bottom: 1px solid #2a2e37; }
+  canvas { width: 100%; height: 180px; background: #1b1e25; border-radius: 12px; margin-top: 8px; }
+  .hidden { display: none; }
+  .foot { color: #6d7079; font-size: 12px; text-align: center; margin: 24px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>GPS Hız Ölçer</h1>
+
+  <div id="liveView">
+    <label class="row">
+      <div>Hareket algılanınca otomatik başlat<small>15 km/h üzerinde 5 sn hareketle başlar, 3 dk durunca durur</small></div>
+      <input type="checkbox" id="autoToggle">
+    </label>
+
+    <div class="speed"><b id="speed">0</b></div>
+    <div class="unit">km/h</div>
+
+    <div class="grid">
+      <div><span id="avg">0</span><small>Ortalama</small></div>
+      <div><span id="max">0</span><small>Maks</small></div>
+      <div><span id="min">0</span><small>Min</small></div>
+      <div><span id="dist">0.0</span><small>km</small></div>
+    </div>
+
+    <div id="lastAccel" class="card hidden"></div>
+    <div id="status" class="status"></div>
+
+    <button id="startBtn">Sürüşü başlat</button>
+
+    <h2>Sürüşlerim</h2>
+    <div id="tripList"></div>
+  </div>
+
+  <div id="detailView" class="hidden">
+    <button class="secondary" id="backBtn">← Geri</button>
+    <h2 id="detailTitle"></h2>
+    <div class="grid" id="detailStats"></div>
+    <h2>Hız grafiği</h2>
+    <canvas id="chart" width="600" height="360"></canvas>
+    <h2>Hızlanmalar</h2>
+    <div id="detailAccels"></div>
+    <button class="secondary" id="deleteBtn" style="margin-top:20px">Sürüşü sil</button>
+  </div>
+
+  <p class="foot">Konum bilgisi yalnızca bu cihazda, tarayıcının kendi depolamasında tutulur.</p>
+</main>
+
+<script>
+(() => {
+  const KEY = 'gpshiz_trips_v1';
+  const AUTO_KEY = 'gpshiz_auto_v1';
+  const NOISE_FLOOR_KMH = 3;
+  const MAX_ACCURACY_M = 25;
+  const AUTO_START_KMH = 15;
+  const AUTO_START_HOLD_MS = 5000;
+  const AUTO_STOP_STILL_MS = 180000;
+
+  const $ = (id) => document.getElementById(id);
+  let trips = [];
+  try { trips = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch (e) { trips = []; }
+
+  let autoStart = localStorage.getItem(AUTO_KEY) === '1';
+  let watchId = null;
+  let wakeLock = null;
+  let rec = null;           // aktif sürüş
+  let idleBuf = [];         // otomatik başlatma tamponu
+  let movingSince = null;
+  let stillSince = null;
+  let suppressAuto = false;
+  let filterBuf = [];
+  let currentKmh = 0;
+  let viewingId = null;
+
+  // ---------- hız filtresi (gürültü + medyan) ----------
+  function filterSpeed(rawKmh) {
+    const clean = (rawKmh == null || isNaN(rawKmh) || rawKmh < NOISE_FLOOR_KMH) ? 0 : rawKmh;
+    filterBuf.push(clean);
+    if (filterBuf.length > 3) filterBuf.shift();
+    const s = [...filterBuf].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  }
+
+  // ---------- hızlanma segmenti tespiti ----------
+  function makeSeg() { return { hist: [], cur: null, peakIdx: 0, since: 0 }; }
+
+  function segFinish(seg) {
+    const t = seg.cur.slice(0, seg.peakIdx + 1);
+    const gain = t[t.length - 1].kmh - t[0].kmh;
+    seg.cur = null; seg.hist = []; seg.peakIdx = 0; seg.since = 0;
+    return gain < 15 ? null : t;
+  }
+
+  function segAdd(seg, s) {
+    if (!seg.cur) {
+      seg.hist.push(s);
+      if (seg.hist.length > 3) seg.hist.shift();
+      if (seg.hist.length === 3) {
+        const a = seg.hist[0];
+        if (s.kmh >= 10 && s.kmh - a.kmh >= 2) {
+          seg.cur = [...seg.hist];
+          seg.peakIdx = seg.cur.length - 1;
+          seg.since = 0;
+        }
+      }
+      return null;
+    }
+    seg.cur.push(s);
+    if (s.kmh > seg.cur[seg.peakIdx].kmh) { seg.peakIdx = seg.cur.length - 1; seg.since = 0; }
+    else seg.since++;
+    const peak = seg.cur[seg.peakIdx].kmh;
+    if (s.kmh < peak - 3 || seg.since >= 3) return segFinish(seg);
+    return null;
+  }
+
+  function segFlush(seg) { return seg.cur ? segFinish(seg) : null; }
+
+  // ---------- süre hesapları (interpolasyonla) ----------
+  function idxAt(samples, level, start) {
+    for (let i = start; i < samples.length; i++) if (samples[i].kmh >= level) return i;
+    return -1;
+  }
+  function crossTime(samples, level, start) {
+    const i = idxAt(samples, level, start);
+    if (i < 0) return null;
+    if (i === 0) return samples[0].t;
+    const p = samples[i - 1], c = samples[i];
+    return p.t + ((level - p.kmh) / (c.kmh - p.kmh)) * (c.t - p.t);
+  }
+  function splitSec(samples, from, to) {
+    if (from === 0 && samples[0].kmh > 5) return null;
+    const tFrom = crossTime(samples, from, 0);
+    if (tFrom == null) return null;
+    const tTo = crossTime(samples, to, idxAt(samples, from, 0));
+    return tTo == null ? null : tTo - tFrom;
+  }
+
+  // ---------- sürüş istatistikleri ----------
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const r = 6371, rad = (d) => d * Math.PI / 180;
+    const dLat = rad(lat2 - lat1), dLon = rad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return 2 * r * Math.asin(Math.sqrt(a));
+  }
+  function computeStats(points) {
+    if (points.length < 2) return { distanceKm: 0, durationSec: 0, avgKmh: 0, maxKmh: 0, minKmh: 0 };
+    let dist = 0, max = 0, min = Infinity;
+    for (let i = 0; i < points.length; i++) {
+      const p = points[i];
+      if (p.kmh > max) max = p.kmh;
+      if (p.kmh > 3 && p.kmh < min) min = p.kmh;
+      if (i > 0) dist += haversineKm(points[i - 1].lat, points[i - 1].lon, p.lat, p.lon);
+    }
+    const dur = points[points.length - 1].t - points[0].t;
+    return {
+      distanceKm: dist,
+      durationSec: dur,
+      avgKmh: dur > 0 ? dist / (dur / 3600) : 0,
+      maxKmh: max,
+      minKmh: min === Infinity ? 0 : min,
+    };
+  }
+
+  // ---------- kayıt yaşam döngüsü ----------
+  function startTrip(from) {
+    rec = { startedAt: from, points: [], segs: [], seg: makeSeg() };
+    const replay = idleBuf.filter((r) => r.at >= from);
+    idleBuf = [];
+    movingSince = null; stillSince = null;
+    for (const r of replay) recordPoint(r.at, r.lat, r.lon, r.kmh);
+    requestWakeLock();
+  }
+
+  function recordPoint(at, lat, lon, kmh) {
+    const s = { t: (at - rec.startedAt) / 1000, lat, lon, kmh };
+    rec.points.push(s);
+    const done = segAdd(rec.seg, s);
+    if (done) rec.segs.push(done);
+  }
+
+  function stopTrip(manual) {
+    if (!rec) return;
+    const tail = segFlush(rec.seg);
+    if (tail) rec.segs.push(tail);
+    const stats = computeStats(rec.points);
+    const trip = {
+      id: Date.now(),
+      startedAt: rec.startedAt,
+      endedAt: Date.now(),
+      ...stats,
+      points: rec.points.map((p) => [round(p.t, 1), round(p.kmh, 1), round(p.lat, 5), round(p.lon, 5)]),
+      accels: rec.segs.map((seg) => ({
+        startKmh: seg[0].kmh,
+        peakKmh: seg[seg.length - 1].kmh,
+        durationSec: seg[seg.length - 1].t - seg[0].t,
+        s0100: splitSec(seg, 0, 100),
+        s80100: splitSec(seg, 80, 100),
+        s100200: splitSec(seg, 100, 200),
+      })),
+    };
+    trips.unshift(trip);
+    saveTrips();
+    rec = null;
+    currentKmh = 0;
+    if (manual) suppressAuto = true;
+    releaseWakeLock();
+    if (!autoStart) stopWatch();
+    render();
+  }
+
+  function round(v, d) { const f = 10 ** d; return Math.round(v * f) / f; }
+
+  function saveTrips() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(trips));
+    } catch (e) {
+      setStatus('Depolama dolu. Eski sürüşleri silin.');
+    }
+  }
+
+  // ---------- otomatik başlatma / durdurma ----------
+  function checkAutoStart(now, kmh) {
+    if (suppressAuto) { if (kmh < 5) suppressAuto = false; return; }
+    if (kmh < AUTO_START_KMH) { movingSince = null; return; }
+    if (movingSince == null) movingSince = now;
+    if (!rec && now - movingSince >= AUTO_START_HOLD_MS) {
+      startTrip(idleBuf.length ? idleBuf[0].at : now);
+    }
+  }
+
+  function checkAutoStop(now, kmh) {
+    if (kmh >= 1) { stillSince = null; return; }
+    if (stillSince == null) stillSince = now;
+    if (now - stillSince >= AUTO_STOP_STILL_MS) stopTrip(false);
+  }
+
+  // ---------- konum ----------
+  function onPosition(pos) {
+    const c = pos.coords;
+    if (c.accuracy > MAX_ACCURACY_M) return;
+    const raw = c.speed == null ? 0 : c.speed * 3.6;
+    const kmh = filterSpeed(raw);
+    const now = Date.now();
+    currentKmh = kmh;
+    setStatus('');
+
+    if (rec) {
+      recordPoint(now, c.latitude, c.longitude, kmh);
+      if (autoStart) checkAutoStop(now, kmh);
+    } else {
+      idleBuf.push({ at: now, lat: c.latitude, lon: c.longitude, kmh });
+      if (idleBuf.length > 8) idleBuf.shift();
+      if (autoStart) checkAutoStart(now, kmh);
+    }
+    render();
+  }
+
+  function onPositionError(e) {
+    if (e.code === 1) setStatus('Konum izni verilmedi. Safari/tarayıcı ayarlarından konuma izin verin.');
+    else if (e.code === 2) setStatus('Konum alınamıyor. GPS sinyali yok olabilir.');
+    else setStatus('Konum zaman aşımına uğradı.');
+  }
+
+  function startWatch() {
+    if (watchId != null) return true;
+    if (!navigator.geolocation) { setStatus('Bu tarayıcı konum desteklemiyor.'); return false; }
+    watchId = navigator.geolocation.watchPosition(onPosition, onPositionError, {
+      enableHighAccuracy: true, maximumAge: 0, timeout: 20000,
+    });
+    return true;
+  }
+
+  function stopWatch() {
+    if (watchId != null) navigator.geolocation.clearWatch(watchId);
+    watchId = null;
+  }
+
+  async function requestWakeLock() {
+    try { if ('wakeLock' in navigator && !wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { /* desteklenmiyor olabilir */ }
+  }
+  function releaseWakeLock() {
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && rec) requestWakeLock();
+  });
+
+  // ---------- arayüz ----------
+  function setStatus(msg) { $('status').textContent = msg; }
+
+  function fmtDate(ms) {
+    return new Date(ms).toLocaleString('tr-TR', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  }
+  function fmtSec(s) { return s == null ? '—' : s.toFixed(1) + ' sn'; }
+
+  function liveStats() {
+    return rec ? computeStats(rec.points) : { avgKmh: 0, maxKmh: 0, minKmh: 0, distanceKm: 0 };
+  }
+
+  function render() {
+    $('speed').textContent = Math.round(currentKmh);
+    $('startBtn').textContent = rec ? 'Kaydı durdur' : 'Sürüşü başlat';
+    $('startBtn').className = rec ? 'stop' : '';
+    const st = liveStats();
+    $('avg').textContent = Math.round(st.avgKmh);
+    $('max').textContent = Math.round(st.maxKmh);
+    $('min').textContent = Math.round(st.minKmh);
+    $('dist').textContent = st.distanceKm.toFixed(1);
+
+    const last = rec && rec.segs.length ? rec.segs[rec.segs.length - 1] : null;
+    if (last) {
+      const a = { startKmh: last[0].kmh, peakKmh: last[last.length - 1].kmh };
+      $('lastAccel').classList.remove('hidden');
+      $('lastAccel').innerHTML =
+        `<b>Son hızlanma: ${Math.round(a.startKmh)} → ${Math.round(a.peakKmh)} km/h</b><br>` +
+        `0-100: ${fmtSec(splitSec(last, 0, 100))} · 80-100: ${fmtSec(splitSec(last, 80, 100))} · 100-200: ${fmtSec(splitSec(last, 100, 200))}`;
+    } else {
+      $('lastAccel').classList.add('hidden');
+    }
+
+    $('tripList').innerHTML = trips.length ? '' : '<p style="color:#9a9ca3">Henüz kayıtlı sürüş yok.</p>';
+    for (const t of trips) {
+      const el = document.createElement('div');
+      el.className = 'trip';
+      el.innerHTML = `<div>${fmtDate(t.startedAt)}${t.endedAt ? '' : ' · kayıt sürüyor'}</div>` +
+        `<small>${t.distanceKm.toFixed(1)} km · ort ${Math.round(t.avgKmh)} · maks ${Math.round(t.maxKmh)} km/h</small>`;
+      el.onclick = () => showDetail(t.id);
+      $('tripList').appendChild(el);
+    }
+  }
+
+  function showDetail(id) {
+    const t = trips.find((x) => x.id === id);
+    if (!t) return;
+    viewingId = id;
+    $('liveView').classList.add('hidden');
+    $('detailView').classList.remove('hidden');
+    $('detailTitle').textContent = fmtDate(t.startedAt);
+    $('detailStats').innerHTML = [
+      ['Ortalama', Math.round(t.avgKmh) + ' km/h'],
+      ['Maks', Math.round(t.maxKmh) + ' km/h'],
+      ['Min', Math.round(t.minKmh) + ' km/h'],
+      ['Mesafe', t.distanceKm.toFixed(1) + ' km'],
+    ].map(([k, v]) => `<div><span>${v}</span><small>${k}</small></div>`).join('');
+    $('detailAccels').innerHTML = t.accels.length
+      ? '<table><tr><th>Aralık</th><th>0-100</th><th>80-100</th><th>100-200</th></tr>' +
+        t.accels.map((a) => `<tr><td>${Math.round(a.startKmh)} → ${Math.round(a.peakKmh)}</td><td>${fmtSec(a.s0100)}</td><td>${fmtSec(a.s80100)}</td><td>${fmtSec(a.s100200)}</td></tr>`).join('') +
+        '</table>'
+      : '<p style="color:#9a9ca3">Hızlanma segmenti yok.</p>';
+    drawChart(t.points);
+  }
+
+  function drawChart(points) {
+    const cv = $('chart'), ctx = cv.getContext('2d');
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    if (points.length < 2) return;
+    const maxT = points[points.length - 1][0] || 1;
+    const maxV = Math.max(10, ...points.map((p) => p[1]));
+    ctx.strokeStyle = '#9ec9ff';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    points.forEach((p, i) => {
+      const x = (p[0] / maxT) * (cv.width - 10) + 5;
+      const y = cv.height - 10 - (p[1] / maxV) * (cv.height - 20);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = '#9a9ca3';
+    ctx.font = '22px sans-serif';
+    ctx.fillText(Math.round(maxV) + ' km/h', 10, 28);
+  }
+
+  $('backBtn').onclick = () => {
+    viewingId = null;
+    $('detailView').classList.add('hidden');
+    $('liveView').classList.remove('hidden');
+    render();
+  };
+  $('deleteBtn').onclick = () => {
+    if (!viewingId || !confirm('Bu sürüş kalıcı olarak silinsin mi?')) return;
+    trips = trips.filter((x) => x.id !== viewingId);
+    saveTrips();
+    $('backBtn').onclick();
+  };
+
+  $('startBtn').onclick = () => {
+    if (rec) { stopTrip(true); return; }
+    if (!startWatch()) return;
+    startTrip(Date.now());
+    render();
+  };
+
+  $('autoToggle').checked = autoStart;
+  $('autoToggle').onchange = (e) => {
+    autoStart = e.target.checked;
+    localStorage.setItem(AUTO_KEY, autoStart ? '1' : '0');
+    if (autoStart) startWatch();
+    else if (!rec) stopWatch();
+  };
+
+  if (autoStart) startWatch();
+  render();
+})();
+</script>
+</body>
+</html>
